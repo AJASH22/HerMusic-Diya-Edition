@@ -131,8 +131,8 @@ object YouTubeStreamingRepository {
 
         val connection = (URL(MUSIC_SEARCH_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 20_000
+            connectTimeout = 8_000
+            readTimeout = 12_000
             doOutput = true
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Content-Type", "application/json")
@@ -365,6 +365,8 @@ object YouTubeStreamingRepository {
 
     fun isLocalTrack(track: OnlineTrack): Boolean = track.videoId.startsWith("local:") ||
         track.url.startsWith("content://") || track.url.startsWith("file://")
+
+    fun isRemoteFlacTrack(track: OnlineTrack): Boolean = RemoteFlacSource.isRemoteFlacTrack(track)
 
     /** Returns current catalogue song suggestions from Apple's public Search API.
      * These are relevance-ranked catalogue results, not chart or streaming rankings. */

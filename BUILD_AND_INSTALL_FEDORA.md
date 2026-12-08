@@ -41,3 +41,13 @@ The Spotify integration is compiled into HerMusic, but Spotify catalogue request
 ## Important verification note
 
 A successful Gradle build and APK installation verify compilation and installation, not every playback or screen interaction. Test those on the actual phone. If the script stops, share `build-install.log` so the first concrete build error can be fixed.
+
+## One-command lossless setup
+
+The complete lossless integration bundle includes `setup_all.sh`. From the extracted project root run:
+
+```bash
+chmod +x setup_all.sh && ./setup_all.sh
+```
+
+This installs and tests the Echo Lossless Extension dependencies, requests Cloudflare browser authorization if needed, generates and uploads the server signing secret, deploys the Worker, then runs Android unit tests/build and installs the APK if exactly one authorized device is connected. If multiple devices are connected, it asks which serial to use. After deployment, copy the printed `workers.dev` URL into HerMusic → Settings → Lossless streaming server. The server URL is not a secret; never paste Cloudflare tokens or passwords into the app.

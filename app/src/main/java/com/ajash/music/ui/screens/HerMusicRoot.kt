@@ -5,11 +5,6 @@ import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Virtualizer
-import android.media.audiofx.Visualizer
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Handler
-import android.os.Looper
 import android.media.MediaMetadataRetriever
 import java.io.File
 import java.util.Locale
@@ -28,6 +23,10 @@ import com.ajash.music.playback.QueueNavigation
 import com.ajash.music.playlists.PlaylistEdits
 import com.ajash.music.playlists.UserPlaylist
 import com.ajash.music.streaming.OnlineTrack
+import com.ajash.music.streaming.LocalAudioQuality
+import com.ajash.music.streaming.RemoteFlacSource
+import com.ajash.music.streaming.EchoLosslessRepository
+import com.ajash.music.streaming.MonochromeRepository
 import com.ajash.music.streaming.ArtistTrackPick
 import com.ajash.music.streaming.SpotifyRankedTrack
 import com.ajash.music.streaming.SpotifyMetadataRepository
@@ -77,10 +76,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -212,6 +208,58 @@ private const val KEY_AUTOPLAY_NEXT = "autoplay_next"
 private const val KEY_REMEMBER_HISTORY = "remember_history"
 private const val KEY_LOCAL_TRACKS = "local_audio_tracks"
 private const val KEY_PROFILE_NAME = "profile_name"
+private const val KEY_MONOCHROME_ENABLED = "monochrome_source_enabled"
+private const val KEY_YOUTUBE_ENABLED = "youtube_music_source_enabled"
+private const val KEY_ECHO_ENABLED = "echo_source_enabled"
+
+private const val KEY_LIKED_TRACKS = "liked_tracks_metadata"
+
+private fun trackToJson(track: OnlineTrack): JSONObject = JSONObject()
+    .put("videoId", track.videoId)
+    .put("title", track.title)
+    .put("uploader", track.uploader)
+    .put("url", track.url)
+    .put("durationSeconds", track.durationSeconds)
+    .put("artworkUrl", track.artworkUrl ?: "")
+    .put("albumTitle", track.albumTitle ?: "")
+    .put("spotifyId", track.spotifyId ?: "")
+    .put("spotifyUrl", track.spotifyUrl ?: "")
+    .put("spotifyArtworkUrl", track.spotifyArtworkUrl ?: "")
+    .put("spotifyReleaseDate", track.spotifyReleaseDate ?: "")
+    .put("spotifyIsrc", track.spotifyIsrc ?: "")
+
+private fun jsonToTrack(item: JSONObject): OnlineTrack? {
+    val videoId = item.optString("videoId").takeIf { it.isNotBlank() } ?: return null
+    return OnlineTrack(
+        videoId = videoId,
+        title = item.optString("title", "Unknown track"),
+        uploader = item.optString("uploader", "Artist unavailable"),
+        url = item.optString("url", "https://music.youtube.com/watch?v=$videoId"),
+        durationSeconds = item.optLong("durationSeconds", 0L),
+        artworkUrl = item.optString("artworkUrl").takeIf { it.isNotBlank() },
+        albumTitle = item.optString("albumTitle").takeIf { it.isNotBlank() },
+        spotifyId = item.optString("spotifyId").takeIf { it.isNotBlank() },
+        spotifyUrl = item.optString("spotifyUrl").takeIf { it.isNotBlank() },
+        spotifyArtworkUrl = item.optString("spotifyArtworkUrl").takeIf { it.isNotBlank() },
+        spotifyReleaseDate = item.optString("spotifyReleaseDate").takeIf { it.isNotBlank() },
+        spotifyIsrc = item.optString("spotifyIsrc").takeIf { it.isNotBlank() }
+    )
+}
+
+private fun readLikedTracks(prefs: SharedPreferences): List<OnlineTrack> = runCatching {
+    val array = JSONArray(prefs.getString(KEY_LIKED_TRACKS, "[]") ?: "[]")
+    (0 until array.length()).mapNotNull { jsonToTrack(array.optJSONObject(it) ?: return@mapNotNull null) }
+}.getOrDefault(emptyList())
+
+private fun saveLikedTrack(prefs: SharedPreferences, track: OnlineTrack, liked: Boolean) {
+    val tracks = readLikedTracks(prefs).filterNot { it.videoId == track.videoId }.toMutableList()
+    if (liked) tracks.add(0, track)
+    val array = JSONArray()
+    tracks.forEach { array.put(trackToJson(it)) }
+    val ids = prefs.getStringSet("liked_track_ids", emptySet()).orEmpty().toMutableSet()
+    if (liked) ids.add(track.videoId) else ids.remove(track.videoId)
+    prefs.edit().putString(KEY_LIKED_TRACKS, array.toString()).putStringSet("liked_track_ids", ids).apply()
+}
 
 private fun readPlaylists(prefs: SharedPreferences): List<UserPlaylist> {
     return try {
@@ -348,16 +396,24 @@ private fun readLocalAudioTrack(context: Context, sourceUri: Uri): OnlineTrack? 
         sourceStream.use { input ->
             destination.outputStream().use { output -> input.copyTo(output) }
         }
-        retriever.setDataSource(destination.absolutePath)
-        val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-            ?.takeIf { it.isNotBlank() } ?: safeName.substringBeforeLast('.', safeName)
-        val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-            ?.takeIf { it.isNotBlank() } ?: "On this device"
-        val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-            ?.takeIf { it.isNotBlank() }
-        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        // Tag extraction is best-effort: some Android builds cannot read FLAC tags
+        // even though Media3's bundled FLAC decoder can play the audio itself.
+        val hasReadableMetadata = runCatching {
+            retriever.setDataSource(destination.absolutePath)
+            true
+        }.getOrDefault(false)
+        fun readTag(key: Int): String? = if (hasReadableMetadata) {
+            runCatching { retriever.extractMetadata(key) }.getOrNull()?.takeIf { it.isNotBlank() }
+        } else null
+        val title = readTag(MediaMetadataRetriever.METADATA_KEY_TITLE)
+            ?: safeName.substringBeforeLast('.', safeName)
+        val artist = readTag(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: "On this device"
+        val album = readTag(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+        val duration = readTag(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull()?.div(1000L) ?: 0L
-        val artworkUri = retriever.embeddedPicture?.let { bytes ->
+        val artworkUri = (if (hasReadableMetadata) {
+            runCatching { retriever.embeddedPicture }.getOrNull()
+        } else null)?.let { bytes ->
             val coverDirectory = File(context.filesDir, "offline-covers").apply { mkdirs() }
             val coverFile = File(coverDirectory, "$stableId.jpg")
             coverFile.writeBytes(bytes)
@@ -427,6 +483,15 @@ private fun writePlaylists(prefs: SharedPreferences, playlists: List<UserPlaylis
 fun HerMusicRoot() {
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    // Apply the clean first-run source defaults once for existing installations too.
+    if (!prefs.getBoolean("music_sources_defaults_v2", false)) {
+        prefs.edit()
+            .putBoolean(KEY_YOUTUBE_ENABLED, true)
+            .putBoolean(KEY_ECHO_ENABLED, false)
+            .putBoolean(KEY_MONOCHROME_ENABLED, false)
+            .putBoolean("music_sources_defaults_v2", true)
+            .apply()
+    }
 
     var world by remember {
         mutableStateOf(
@@ -437,10 +502,14 @@ fun HerMusicRoot() {
     var showAccents by remember { mutableStateOf(prefs.getBoolean(KEY_ACCENTS, false)) }
     var compactGrid by remember { mutableStateOf(prefs.getBoolean(KEY_COMPACT, false)) }
     var autoplayNext by remember { mutableStateOf(prefs.getBoolean(KEY_AUTOPLAY_NEXT, true)) }
+    var youtubeEnabled by remember(prefs) { mutableStateOf(prefs.getBoolean(KEY_YOUTUBE_ENABLED, true)) }
+    var echoEnabled by remember(prefs) { mutableStateOf(prefs.getBoolean(KEY_ECHO_ENABLED, false)) }
+    var monochromeEnabled by remember(prefs) { mutableStateOf(prefs.getBoolean(KEY_MONOCHROME_ENABLED, false)) }
     var rememberHistory by remember { mutableStateOf(prefs.getBoolean(KEY_REMEMBER_HISTORY, true)) }
     var profileName by remember { mutableStateOf(prefs.getString(KEY_PROFILE_NAME, "Music lover") ?: "Music lover") }
     var localTracks by remember(prefs) { mutableStateOf(readLocalTracks(prefs)) }
     var showEqualizer by remember { mutableStateOf(false) }
+    var showRemoteFlacDialog by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(HerPage.HOME) }
     var searchQuery by remember { mutableStateOf("") }
     var libraryTab by remember { mutableStateOf("All") }
@@ -455,6 +524,13 @@ fun HerMusicRoot() {
     var spotifyClientId by remember(prefs) {
         mutableStateOf(prefs.getString(SpotifyMetadataRepository.PREF_CLIENT_ID, SpotifyMetadataRepository.DEFAULT_CLIENT_ID) ?: SpotifyMetadataRepository.DEFAULT_CLIENT_ID)
     }
+    var losslessServerUrl by remember(prefs) {
+        mutableStateOf(
+            prefs.getString("lossless_server_url", null)
+                ?.takeIf { it.isNotBlank() }
+                ?: EchoLosslessRepository.DEFAULT_SERVER_URL
+        )
+    }
     var spotifyConnected by remember(prefs) { mutableStateOf(SpotifyMetadataRepository.isConnected(prefs)) }
     var spotifyConnecting by remember { mutableStateOf(false) }
     var spotifyStatus by remember { mutableStateOf<String?>(null) }
@@ -468,6 +544,12 @@ fun HerMusicRoot() {
     var selectedAudioQuality by remember { mutableStateOf("") }
     var onlineQueue by remember { mutableStateOf<List<OnlineTrack>>(emptyList()) }
     var recentlyPlayed by remember(prefs) { mutableStateOf(readRecentlyPlayed(prefs)) }
+    var likedTracks by remember(prefs) { mutableStateOf(readLikedTracks(prefs)) }
+    LaunchedEffect(page) { if (page == HerPage.LIBRARY) likedTracks = readLikedTracks(prefs) }
+    val updateLikedTrack: (OnlineTrack, Boolean) -> Unit = { track, liked ->
+        saveLikedTrack(prefs, track, liked)
+        likedTracks = readLikedTracks(prefs)
+    }
     var queueIndex by remember { mutableIntStateOf(-1) }
     var playbackRequestId by remember { mutableIntStateOf(0) }
     var shuffleEnabled by remember { mutableStateOf(false) }
@@ -479,6 +561,7 @@ fun HerMusicRoot() {
     var lyricsLoading by remember { mutableStateOf(false) }
     var lyricsError by remember { mutableStateOf<String?>(null) }
     var onlineResults by remember { mutableStateOf<List<OnlineTrack>>(emptyList()) }
+    var onlineSearchRequestId by remember { mutableIntStateOf(0) }
     var isOnlineSearching by remember { mutableStateOf(false) }
     var onlineSearchError by remember { mutableStateOf<String?>(null) }
     var mediaController by remember { mutableStateOf<MediaController?>(null) }
@@ -591,31 +674,85 @@ fun HerMusicRoot() {
 
     fun searchOnline(query: String) {
         if (query.isBlank()) {
+            onlineSearchRequestId += 1
             onlineResults = emptyList()
             onlineSearchError = null
             isOnlineSearching = false
             return
         }
+        onlineSearchRequestId += 1
+        val requestId = onlineSearchRequestId
+        onlineResults = emptyList()
         isOnlineSearching = true
         onlineSearchError = null
+        // Return the first enabled catalogue quickly, then append the other enabled
+        // catalogues as they finish. This keeps the screen useful during slower APIs.
         rootScope.launch {
-            runCatching {
-                val youtubeResults = withContext(Dispatchers.IO) { YouTubeStreamingRepository.search(query) }
-                if (SpotifyMetadataRepository.isConnected(prefs)) {
+            val collected = linkedMapOf<String, OnlineTrack>()
+            var lastError: String? = null
+            suspend fun publish() {
+                if (searchQuery == query && onlineSearchRequestId == requestId) {
+                    onlineResults = collected.values.sortedBy { track ->
+                        when {
+                            EchoLosslessRepository.isTrack(track) -> 0
+                            MonochromeRepository.isTrack(track) -> 1
+                            else -> 2
+                        }
+                    }
+                    // Stop showing the blocking search state as soon as the first
+                    // catalogue has results; slower enabled sources can fill in later.
+                    if (collected.isNotEmpty()) isOnlineSearching = false
+                }
+            }
+            if (youtubeEnabled) {
+                val youtubeAttempt = withContext(Dispatchers.IO) {
+                    runCatching { YouTubeStreamingRepository.search(query) }
+                }
+                val youtubeResults = youtubeAttempt.getOrElse {
+                    lastError = it.message
+                    emptyList()
+                }
+                val enrichedYoutube = if (youtubeResults.isNotEmpty() && SpotifyMetadataRepository.isConnected(prefs)) {
                     withContext(Dispatchers.IO) {
                         runCatching { SpotifyMetadataRepository.enrichSearchResults(prefs, youtubeResults, query) }
                             .getOrDefault(youtubeResults)
                     }
                 } else youtubeResults
-            }.onSuccess { results ->
-                if (searchQuery == query) onlineResults = results
-            }.onFailure { error ->
-                if (searchQuery == query) {
-                    onlineResults = emptyList()
-                    onlineSearchError = error.message ?: "Online search is temporarily unavailable."
-                }
+                enrichedYoutube.forEach { collected[it.videoId] = it }
+                publish()
             }
-            if (searchQuery == query) isOnlineSearching = false
+            if (echoEnabled) {
+                val echoAttempt = withContext(Dispatchers.IO) {
+                    runCatching { EchoLosslessRepository.search(losslessServerUrl, query) }
+                }
+                echoAttempt.onFailure { if (lastError == null) lastError = it.message }
+                echoAttempt.getOrDefault(emptyList()).forEach { collected[it.videoId] = it }
+                publish()
+            }
+            if (monochromeEnabled) {
+                val monochromeAttempt = withContext(Dispatchers.IO) {
+                    runCatching { MonochromeRepository.search(query) }
+                }
+                monochromeAttempt.onFailure { if (lastError == null) lastError = it.message }
+                monochromeAttempt.getOrDefault(emptyList()).forEach { collected[it.videoId] = it }
+                publish()
+            }
+            if (searchQuery == query && onlineSearchRequestId == requestId) {
+                // Keep the familiar catalogue order without exposing provider names.
+                onlineResults = collected.values.sortedBy { track ->
+                    when {
+                        EchoLosslessRepository.isTrack(track) -> 0
+                        MonochromeRepository.isTrack(track) -> 1
+                        else -> 2
+                    }
+                }
+                if (onlineResults.isEmpty()) {
+                    onlineSearchError = lastError ?: if (!youtubeEnabled && !echoEnabled && !monochromeEnabled) {
+                        "Turn on at least one music source in Settings."
+                    } else "No online results found. Try another song or artist."
+                }
+                isOnlineSearching = false
+            }
         }
     }
 
@@ -644,13 +781,28 @@ fun HerMusicRoot() {
         selectedArtworkUrl = track.artworkUrl
         selectedSpotifyUrl = track.spotifyUrl
         val isLocal = YouTubeStreamingRepository.isLocalTrack(track)
-        selectedAudioQuality = if (isLocal) "On-device audio" else "Resolving best available stream…"
-        currentSourceLabel = if (isLocal) "On this device" else "YouTube Music"
+        val isRemoteFlac = YouTubeStreamingRepository.isRemoteFlacTrack(track)
+        val isEchoLossless = EchoLosslessRepository.isTrack(track)
+        val isMonochrome = MonochromeRepository.isTrack(track)
+        selectedAudioQuality = when {
+            isLocal -> "On-device audio"
+            isRemoteFlac -> "Checking remote FLAC source…"
+            isEchoLossless -> "Resolving lossless FLAC…"
+            isMonochrome -> "Verifying Monochrome FLAC…"
+            else -> "Resolving best available stream…"
+        }
+        currentSourceLabel = when {
+            isLocal -> "On this device"
+            isRemoteFlac -> "Online FLAC"
+            isEchoLossless -> "Lossless catalogue"
+            isMonochrome -> "Monochrome"
+            else -> "YouTube Music"
+        }
         rootScope.launch {
             runCatching {
                 // Older saved results can contain a placeholder artist. Refresh the
                 // selected title once before play, but never substitute a different artist.
-                val playableTrack = if (!isLocal && (
+                val playableTrack = if (!isLocal && !isRemoteFlac && !isEchoLossless && !isMonochrome && (
                     track.uploader.isBlank() || track.uploader.equals("Unknown artist", true) ||
                         track.uploader.equals("Artist unavailable", true)
                     )) {
@@ -668,17 +820,49 @@ fun HerMusicRoot() {
                     selectedTrackName = playableTrack.title
                     selectedTrackArtist = playableTrack.uploader
                     selectedArtworkUrl = playableTrack.artworkUrl
-                    val mediaUri = if (isLocal) {
-                        playableTrack.url
-                    } else {
-                        withContext(Dispatchers.IO) { YouTubeStreamingRepository.resolveAudio(playableTrack.videoId).url }
+                    val mediaUri = when {
+                        isLocal -> {
+                            selectedAudioQuality = withContext(Dispatchers.IO) {
+                                LocalAudioQuality.labelFor(playableTrack.url)
+                            }
+                            playableTrack.url
+                        }
+                        isRemoteFlac -> {
+                            val inspection = withContext(Dispatchers.IO) {
+                                RemoteFlacSource.inspect(playableTrack.url)
+                            }
+                            selectedAudioQuality = inspection.qualityLabel
+                            playableTrack.url
+                        }
+                        isEchoLossless -> {
+                            val resolved = withContext(Dispatchers.IO) {
+                                EchoLosslessRepository.resolve(playableTrack.url, playableTrack.videoId)
+                            }
+                            selectedAudioQuality = resolved.qualityLabel
+                            currentSourceLabel = "Echo Lossless · ${resolved.codec.ifBlank { "FLAC" }}"
+                            resolved.url
+                        }
+                        isMonochrome -> {
+                            val resolved = withContext(Dispatchers.IO) {
+                                MonochromeRepository.resolveAndInspect(playableTrack.videoId)
+                            }
+                            selectedAudioQuality = resolved.qualityLabel
+                            currentSourceLabel = "Monochrome · FLAC"
+                            resolved.url
+                        }
+                        else -> {
+                            val resolved = withContext(Dispatchers.IO) {
+                                YouTubeStreamingRepository.resolveAudio(playableTrack.videoId)
+                            }
+                            selectedAudioQuality = resolved.qualityLabel
+                            resolved.url
+                        }
                     }
                     playableTrack to mediaUri
                 }
             }.onSuccess { prepared ->
                 if (prepared == null || thisRequest != playbackRequestId) return@onSuccess
                 val (playableTrack, mediaUri) = prepared
-                if (!isLocal) selectedAudioQuality = "Best available stream"
                 val metadataBuilder = MediaMetadata.Builder()
                     .setTitle(playableTrack.title)
                     .setArtist(playableTrack.uploader)
@@ -702,7 +886,10 @@ fun HerMusicRoot() {
                 // reuse the short-lived cached URL instead of waiting on extraction.
                 if (!shuffleEnabled && onlineQueue.size > 1) {
                     val upcoming = onlineQueue.getOrNull(queueIndex + 1)
-                    if (upcoming != null && !YouTubeStreamingRepository.isLocalTrack(upcoming)) {
+                    if (upcoming != null && !YouTubeStreamingRepository.isLocalTrack(upcoming) &&
+                        !YouTubeStreamingRepository.isRemoteFlacTrack(upcoming) &&
+                        !EchoLosslessRepository.isTrack(upcoming) &&
+                        !MonochromeRepository.isTrack(upcoming)) {
                         rootScope.launch {
                             withContext(Dispatchers.IO) {
                                 YouTubeStreamingRepository.prefetchAudio(upcoming.videoId)
@@ -714,6 +901,7 @@ fun HerMusicRoot() {
             }.onFailure { error ->
                 if (thisRequest == playbackRequestId) {
                     onlineSearchError = error.message ?: "Could not start this track."
+                    if (isRemoteFlac) settingsMessage = error.message ?: "Could not open the remote FLAC URL."
                 }
             }
         }
@@ -835,9 +1023,12 @@ fun HerMusicRoot() {
 
     // Refresh metadata for saved history and playlist tracks on every app launch.
     // A bounded batch protects the public catalogue from a burst of requests.
-    LaunchedEffect(prefs) {
+    LaunchedEffect(page, prefs) {
+        // Avoid a burst of metadata requests during app startup. Refresh saved items
+        // only when the user opens Library, where that information is actually shown.
+        if (page != HerPage.LIBRARY) return@LaunchedEffect
         val combined = (recentlyPlayed + playlists.flatMap { it.tracks })
-            .filterNot { YouTubeStreamingRepository.isLocalTrack(it) }
+            .filterNot { YouTubeStreamingRepository.isLocalTrack(it) || EchoLosslessRepository.isTrack(it) || MonochromeRepository.isTrack(it) }
             .distinctBy { it.videoId }
             .take(50)
         if (combined.isNotEmpty()) {
@@ -847,7 +1038,8 @@ fun HerMusicRoot() {
                 combined.map { track ->
                     async(Dispatchers.IO) {
                         limiter.withPermit {
-                            val base = runCatching { YouTubeStreamingRepository.refreshTrackMetadata(track) }.getOrDefault(track)
+                            val base = if (EchoLosslessRepository.isTrack(track) || MonochromeRepository.isTrack(track)) track else
+                                runCatching { YouTubeStreamingRepository.refreshTrackMetadata(track) }.getOrDefault(track)
                             if (SpotifyMetadataRepository.isConnected(prefs) && track.videoId in spotifyTargets) {
                                 runCatching { SpotifyMetadataRepository.enrichTrack(prefs, base, forceRefresh = true) }.getOrDefault(base)
                             } else base
@@ -1113,6 +1305,8 @@ fun HerMusicRoot() {
                         onTab = { libraryTab = it },
                         playlists = playlists,
                         localTracks = localTracks,
+                        likedTracks = likedTracks,
+                        onUnlikeTrack = { updateLikedTrack(it, false) },
                         onOpenAlbum = ::openAlbum,
                         onAddAlbum = { addAlbumTarget = it },
                         onOpenPlaylist = { activePlaylistId = it; page = HerPage.PLAYLISTS },
@@ -1139,6 +1333,7 @@ fun HerMusicRoot() {
                         spotifyUrl = selectedSpotifyUrl,
                         currentTrack = onlineQueue.getOrNull(queueIndex),
                         onAddCurrentTrack = { onlineQueue.getOrNull(queueIndex)?.let { addTrackTarget = it } },
+                        onToggleLike = updateLikedTrack,
                         positionMs = currentPositionMs,
                         durationMs = currentDurationMs,
                         shuffleEnabled = shuffleEnabled,
@@ -1232,6 +1427,29 @@ fun HerMusicRoot() {
                             profileName = it
                             prefs.edit().putString(KEY_PROFILE_NAME, it).apply()
                         },
+                        youtubeEnabled = youtubeEnabled,
+                        onYoutubeEnabled = { enabled ->
+                            youtubeEnabled = enabled
+                            prefs.edit().putBoolean(KEY_YOUTUBE_ENABLED, enabled).apply()
+                            if (searchQuery.isNotBlank()) searchOnline(searchQuery)
+                        },
+                        echoEnabled = echoEnabled,
+                        onEchoEnabled = { enabled ->
+                            echoEnabled = enabled
+                            prefs.edit().putBoolean(KEY_ECHO_ENABLED, enabled).apply()
+                            if (searchQuery.isNotBlank()) searchOnline(searchQuery)
+                        },
+                        monochromeEnabled = monochromeEnabled,
+                        onMonochromeEnabled = { enabled ->
+                            monochromeEnabled = enabled
+                            prefs.edit().putBoolean(KEY_MONOCHROME_ENABLED, enabled).apply()
+                            if (searchQuery.isNotBlank()) searchOnline(searchQuery)
+                        },
+                        losslessServerUrl = losslessServerUrl,
+                        onLosslessServerUrl = {
+                            losslessServerUrl = it
+                            prefs.edit().putString("lossless_server_url", it.trim().trimEnd('/')).apply()
+                        },
                         spotifyClientId = spotifyClientId,
                         onSpotifyClientId = {
                             spotifyClientId = it
@@ -1265,6 +1483,7 @@ fun HerMusicRoot() {
                             spotifyStatus = "Spotify disconnected. Existing saved metadata is kept."
                         },
                         onOpenEqualizer = { showEqualizer = true },
+                        onAddRemoteFlac = { showRemoteFlacDialog = true },
                         onClearCache = {
                             YouTubeStreamingRepository.clearArtworkCaches()
                             context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
@@ -1301,6 +1520,19 @@ fun HerMusicRoot() {
             audioSessionId = audioSessionId,
             prefs = prefs,
             onDismiss = { showEqualizer = false }
+        )
+    }
+
+    if (showRemoteFlacDialog) {
+        RemoteFlacDialog(
+            p = palette,
+            onDismiss = { showRemoteFlacDialog = false },
+            onPlay = { url, title, artist ->
+                showRemoteFlacDialog = false
+                runCatching { RemoteFlacSource.createTrack(url, title, artist) }
+                    .onSuccess { track -> playOnline(track) }
+                    .onFailure { error -> settingsMessage = error.message ?: "Could not add this FLAC stream." }
+            }
         )
     }
 
@@ -1625,8 +1857,14 @@ private fun HomePage(
             val taylorArtJob = async(Dispatchers.IO) { runCatching { YouTubeStreamingRepository.fetchArtistSongPicks("Taylor Swift", 20) }.getOrDefault(emptyList()) }
             val releasesJob = async(Dispatchers.IO) { runCatching { YouTubeStreamingRepository.fetchArtistReleases("Taylor Swift", 12) }.getOrDefault(emptyList()) }
             val otherArtistsJob = async(Dispatchers.IO) {
-                listOf("Olivia Rodrigo", "Sabrina Carpenter", "Gracie Abrams").associateWith { artist ->
-                    runCatching { YouTubeStreamingRepository.fetchArtistSongPicks(artist, 4) }.getOrDefault(emptyList())
+                coroutineScope {
+                    listOf("Olivia Rodrigo", "Sabrina Carpenter", "Gracie Abrams").map { artist ->
+                        async(Dispatchers.IO) {
+                            artist to runCatching {
+                                YouTubeStreamingRepository.fetchArtistSongPicks(artist, 4)
+                            }.getOrDefault(emptyList())
+                        }
+                    }.awaitAll().toMap()
                 }
             }
             listOf(rankingsJob.await(), taylorArtJob.await(), releasesJob.await(), otherArtistsJob.await())
@@ -2096,7 +2334,7 @@ private fun SearchPage(
                 AlbumGrid(p, collectionAlbums, false, onOpenAlbum, onAddAlbum)
             }
         } else {
-            SectionTitle("Search results", "Spotify metadata enrichment · YouTube Music playback", p)
+            SectionTitle("Search results", "Songs from your enabled music sources", p)
             Spacer(Modifier.height(9.dp))
             when {
                 isOnlineSearching -> Text(
@@ -2117,16 +2355,10 @@ private fun SearchPage(
                     modifier = Modifier.padding(vertical = 8.dp)
                 )
                 else -> onlineResults.forEach { track ->
-                    OnlineTrackRow(p, track, onClick = { onPlayOnline(track) }, onAdd = { onAddTrack(track) })
+                    OnlineTrackRow(p, track, onClick = { onPlayOnline(track) }, onAdd = { onAddTrack(track) }, loadFallbackArtwork = false)
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Text(
-                "Track, artist and album details are enriched from Spotify when connected. Artwork and metadata link back to Spotify; audio playback is resolved separately from YouTube Music.",
-                color = p.muted,
-                fontSize = 9.sp,
-                lineHeight = 13.sp
-            )
         }
     }
 }
@@ -2141,7 +2373,9 @@ private fun OnlineTrackRow(
     p: HerPalette,
     track: OnlineTrack,
     onClick: () -> Unit,
-    onAdd: (() -> Unit)? = null
+    onAdd: (() -> Unit)? = null,
+    onLikeChanged: ((Boolean) -> Unit)? = null,
+    loadFallbackArtwork: Boolean = true
 ) {
     val context = LocalContext.current
     val likedPrefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -2149,8 +2383,8 @@ private fun OnlineTrackRow(
         mutableStateOf(likedPrefs.getStringSet("liked_track_ids", emptySet()).orEmpty().contains(track.videoId))
     }
     var fallbackArtwork by remember(track.videoId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(track.videoId, track.artworkUrl) {
-        if (track.artworkUrl.isNullOrBlank()) {
+    LaunchedEffect(track.videoId, track.artworkUrl, loadFallbackArtwork) {
+        if (loadFallbackArtwork && track.artworkUrl.isNullOrBlank()) {
             fallbackArtwork = withContext(Dispatchers.IO) {
                 runCatching { YouTubeStreamingRepository.fetchTrackArtwork(track.title, track.uploader) }.getOrNull()
                     ?: if (track.uploader.equals("Artist unavailable", true) || track.uploader.equals("Unknown artist", true)) null
@@ -2182,6 +2416,13 @@ private fun OnlineTrackRow(
         }
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val providerName = when {
+                EchoLosslessRepository.isTrack(track) -> "Echo"
+                MonochromeRepository.isTrack(track) -> "Monochrome"
+                else -> "YouTube Music"
+            }
+            Text(providerName, color = p.accent, fontSize = 8.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp, maxLines = 1)
             Text(track.title, color = p.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
@@ -2200,9 +2441,8 @@ private fun OnlineTrackRow(
         Text(if (isLiked) "♥" else "♡", color = if (isLiked) p.accent else p.muted,
             fontSize = 19.sp, modifier = Modifier.clickable {
                 isLiked = !isLiked
-                val updated = likedPrefs.getStringSet("liked_track_ids", emptySet()).orEmpty().toMutableSet()
-                if (isLiked) updated.add(track.videoId) else updated.remove(track.videoId)
-                likedPrefs.edit().putStringSet("liked_track_ids", updated).apply()
+                saveLikedTrack(likedPrefs, track, isLiked)
+                onLikeChanged?.invoke(isLiked)
             }.padding(horizontal = 7.dp))
         if (onAdd != null) {
             Text("⋮", color = p.accent, fontSize = 22.sp,
@@ -2356,6 +2596,8 @@ private fun LibraryPage(
     onTab: (String) -> Unit,
     playlists: List<UserPlaylist>,
     localTracks: List<OnlineTrack>,
+    likedTracks: List<OnlineTrack>,
+    onUnlikeTrack: (OnlineTrack) -> Unit,
     onOpenAlbum: (MusicAlbum) -> Unit,
     onAddAlbum: (MusicAlbum) -> Unit,
     onOpenPlaylist: (Long) -> Unit,
@@ -2375,13 +2617,25 @@ private fun LibraryPage(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            listOf("All", "Studio", "Live", "Artists", "Playlists", "Offline").forEach { label ->
+            listOf("All", "Liked", "Studio", "Live", "Artists", "Playlists", "Offline").forEach { label ->
                 FilterChip(p, label, selected = tab == label) { onTab(label) }
             }
         }
         Spacer(Modifier.height(17.dp))
 
         when (tab) {
+            "Liked" -> {
+                SectionTitle("Liked songs", "${likedTracks.size} saved songs", p)
+                Spacer(Modifier.height(10.dp))
+                if (likedTracks.isEmpty()) {
+                    EmptyPanel(p, "No liked songs yet", "Tap the heart on any song to save it here. Your liked songs stay on this device.")
+                } else {
+                    likedTracks.forEach { track ->
+                        OnlineTrackRow(p, track, onClick = { onPlayTrack(track) }, onAdd = { onAddTrack(track) },
+                            onLikeChanged = { onUnlikeTrack(track) })
+                    }
+                }
+            }
             "All" -> {
                 SectionTitle("Studio albums", "${studioAlbums.size} albums", p)
                 Spacer(Modifier.height(10.dp))
@@ -2422,7 +2676,7 @@ private fun LibraryPage(
             "Offline" -> {
                 SectionTitle("On-device music", "Audio copied to this device for offline playback", p)
                 Spacer(Modifier.height(9.dp))
-                SettingActionRow(p, "IMPORT AUDIO FILES", "Import audio files into HerMusic for offline playback") {
+                SettingActionRow(p, "IMPORT AUDIO FILES", "Import FLAC for lossless playback, or other audio files for offline listening") {
                     onImportLocal()
                 }
                 Spacer(Modifier.height(8.dp))
@@ -2589,82 +2843,48 @@ private fun BottomNavigation(p: HerPalette, page: HerPage, onSelect: (HerPage) -
 }
 
 @Composable
-private fun LiveWaveform(
-    audioSessionId: Int,
-    isPlaying: Boolean,
+private fun PlayerWaveform(
     progress: Float,
-    p: HerPalette,
-    style: Int,
+    palette: HerPalette,
     modifier: Modifier = Modifier
 ) {
-    var waveform by remember(audioSessionId) { mutableStateOf(List(72) { 0.045f }) }
-    var visualizerAvailable by remember(audioSessionId) { mutableStateOf(false) }
-    DisposableEffect(audioSessionId, isPlaying) {
-        if (audioSessionId <= 0) {
-            visualizerAvailable = false
-            onDispose { }
-        } else {
-            val visualizer = runCatching { Visualizer(audioSessionId) }.getOrNull()
-            if (visualizer == null) {
-                visualizerAvailable = false
-                onDispose { }
-            } else {
-                val mainHandler = Handler(Looper.getMainLooper())
-                runCatching { visualizer.captureSize = Visualizer.getCaptureSizeRange()[1] }
-                visualizer.setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                    override fun onWaveFormDataCapture(v: Visualizer, data: ByteArray, samplingRate: Int) {
-                        val bucketCount = 72
-                        val levels = List(bucketCount) { bucket ->
-                            val start = bucket * data.size / bucketCount
-                            val end = ((bucket + 1) * data.size / bucketCount).coerceAtLeast(start + 1)
-                            val energy = (start until end).map { index ->
-                                val sample = (data[index].toInt() and 0xff) - 128
-                                sample * sample
-                            }.average()
-                            (kotlin.math.sqrt(energy) / 112.0).toFloat().coerceIn(0.045f, 1f)
-                        }
-                        mainHandler.post { waveform = levels }
-                    }
-                    override fun onFftDataCapture(v: Visualizer, data: ByteArray, samplingRate: Int) = Unit
-                }, Visualizer.getMaxCaptureRate() / 2, true, false)
-                runCatching { visualizer.enabled = isPlaying }
-                visualizerAvailable = true
-                onDispose {
-                    runCatching { visualizer.enabled = false }
-                    runCatching { visualizer.release() }
-                }
-            }
+    // Lightweight waveform timeline; no microphone permission or audio Visualizer needed.
+    val heights = remember {
+        List(88) { index ->
+            (0.20f + 0.80f * kotlin.math.abs(kotlin.math.sin(index * 0.19f)) *
+                (0.62f + 0.38f * kotlin.math.abs(kotlin.math.cos(index * 0.071f)))).coerceIn(0.12f, 1f)
         }
     }
-    val motion = rememberInfiniteTransition(label = "wave-ambient")
-    val shimmer by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(2600), RepeatMode.Reverse), label = "wave-shimmer")
-    val colors = when (style) {
-        1 -> listOf(Color(0xFFB9A5FF), Color(0xFFFFA9D0), Color(0xFFFFD6A5))
-        2 -> listOf(Color(0xFF83D8D0), Color(0xFF9EBBFF), Color(0xFFC9A7FF))
-        else -> listOf(p.accent, p.accentSoft, p.ink.copy(alpha = 0.82f))
-    }
-    Canvas(modifier.fillMaxWidth()) {
-        val count = waveform.size.coerceAtLeast(1)
-        val step = size.width / count
-        val mid = size.height * 0.52f
-        val barWidth = (step * 0.62f).coerceAtLeast(1f)
-        waveform.forEachIndexed { index, raw ->
-            val live = if (visualizerAvailable) raw else 0.045f
-            val pulse = if (isPlaying && visualizerAvailable) (0.90f + 0.10f * shimmer) else 1f
-            val amplitude = (live * pulse).coerceIn(0.035f, 1f)
-            val h = (amplitude * size.height * 0.88f).coerceAtLeast(2.dp.toPx())
+    Canvas(modifier) {
+        val step = size.width / heights.size
+        val barWidth = (step * 0.58f).coerceAtLeast(1.dp.toPx())
+        val centerY = size.height / 2f
+        val maxHeight = size.height * 0.82f
+        heights.forEachIndexed { index, value ->
             val x = index * step + (step - barWidth) / 2f
-            val color = if (index / count.toFloat() <= progress.coerceIn(0f, 1f))
-                colors[index % colors.size] else p.muted.copy(alpha = 0.28f)
-            // Soft halo plus crisp rounded bar gives a glassy, music-reactive finish.
-            drawRoundRect(color.copy(alpha = 0.20f), androidx.compose.ui.geometry.Offset(x - 1.dp.toPx(), mid - h * 0.56f),
-                androidx.compose.ui.geometry.Size(barWidth + 2.dp.toPx(), h * 1.12f), androidx.compose.ui.geometry.CornerRadius(barWidth))
-            drawRoundRect(color, androidx.compose.ui.geometry.Offset(x, mid - h / 2f),
-                androidx.compose.ui.geometry.Size(barWidth, h), androidx.compose.ui.geometry.CornerRadius(barWidth))
+            val h = maxHeight * value
+            val active = index.toFloat() / heights.size <= progress.coerceIn(0f, 1f)
+            val warm = index < heights.size * 0.58f
+            val color = when {
+                active && warm -> Color(0xFFFF8A45)
+                active -> Color(0xFFFFD1B0)
+                warm -> Color(0xFFB85F36).copy(alpha = 0.42f)
+                else -> palette.muted.copy(alpha = 0.42f)
+            }
+            drawRoundRect(
+                color = color,
+                topLeft = androidx.compose.ui.geometry.Offset(x, centerY - h / 2f),
+                size = androidx.compose.ui.geometry.Size(barWidth, h),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f)
+            )
         }
         val markerX = size.width * progress.coerceIn(0f, 1f)
-        drawLine(colors.first().copy(alpha = 0.8f), androidx.compose.ui.geometry.Offset(markerX, mid - size.height * 0.46f),
-            androidx.compose.ui.geometry.Offset(markerX, mid + size.height * 0.46f), strokeWidth = 1.dp.toPx())
+        drawLine(
+            color = Color.White.copy(alpha = 0.76f),
+            start = androidx.compose.ui.geometry.Offset(markerX, centerY - maxHeight * 0.52f),
+            end = androidx.compose.ui.geometry.Offset(markerX, centerY + maxHeight * 0.52f),
+            strokeWidth = 1.dp.toPx()
+        )
     }
 }
 
@@ -2681,6 +2901,7 @@ private fun PlayerPage(
     spotifyUrl: String?,
     currentTrack: OnlineTrack?,
     onAddCurrentTrack: () -> Unit,
+    onToggleLike: (OnlineTrack, Boolean) -> Unit,
     positionMs: Long,
     durationMs: Long,
     shuffleEnabled: Boolean,
@@ -2696,24 +2917,10 @@ private fun PlayerPage(
     onEqualizer: () -> Unit
 ) {
     val context = LocalContext.current
-    val audioSessionPrefs = remember(context) { context.getSharedPreferences("hermusic_refined_settings", Context.MODE_PRIVATE) }
-    val audioSessionId = remember(audioSessionPrefs) { audioSessionPrefs.getInt("audio_session_id", 0) }
-    var waveformEnabled by remember { mutableStateOf(false) }
-    val waveformPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        waveformEnabled = granted
-    }
     val likedPrefs = remember(context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     var isCurrentTrackLiked by remember(currentTrack?.videoId) {
         mutableStateOf(currentTrack?.videoId?.let { likedPrefs.getStringSet("liked_track_ids", emptySet()).orEmpty().contains(it) } ?: false)
     }
-    var selectedPlayerSticker by remember { mutableIntStateOf(0) }
-    var waveformStyle by remember { mutableIntStateOf(audioSessionPrefs.getInt("player_wave_style", 0).coerceIn(0, 2)) }
-    val playerStickers = listOf(
-        "♡" to R.drawable.swiftie_mix_taylor_heart,
-        "✦" to R.drawable.swiftie_mix_swiftie_stars,
-        "1989" to R.drawable.swiftie_mix_1989_tv_logo,
-        "Karma" to R.drawable.swiftie_mix_karma_cat
-    )
     val artworkTransition = rememberInfiniteTransition(label = "lover-player-artwork")
     val artworkScale by artworkTransition.animateFloat(
         initialValue = 1f,
@@ -2725,30 +2932,8 @@ private fun PlayerPage(
         label = "artwork-pulse"
     )
 
-    val ambientColors = when (waveformStyle) {
-        1 -> listOf(Color(0xFFB9A5FF), Color(0xFFFFA9D0), Color(0xFFFFD6A5))
-        2 -> listOf(Color(0xFF83D8D0), Color(0xFF9EBBFF), Color(0xFFC9A7FF))
-        else -> listOf(p.accent, p.accentSoft, p.ink.copy(alpha = 0.82f))
-    }
     PageColumn(modifier = Modifier
-        .background(Brush.verticalGradient(listOf(p.background, p.surface, p.background)))
-        .drawBehind {
-            if (waveformEnabled) {
-                val bandHeight = size.height * 0.20f
-                repeat(4) { band ->
-                    val y = size.height * (0.17f + band * 0.21f)
-                    val path = Path().apply {
-                        moveTo(0f, y)
-                        cubicTo(size.width * 0.22f, y - bandHeight, size.width * 0.32f, y + bandHeight,
-                            size.width * 0.53f, y)
-                        cubicTo(size.width * 0.73f, y - bandHeight * 0.8f, size.width * 0.82f,
-                            y + bandHeight * 0.75f, size.width, y - bandHeight * 0.06f)
-                    }
-                    drawPath(path, ambientColors[band % ambientColors.size].copy(alpha = 0.075f + band * 0.012f),
-                        style = Stroke(width = (1.4f + band * 0.55f).dp.toPx()))
-                }
-            }
-        }) {
+        .background(Brush.verticalGradient(listOf(p.background, p.surface, p.background)))) {
         Spacer(Modifier.height(8.dp))
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Text("NOW PLAYING", color = p.muted, fontSize = 10.sp,
@@ -2779,24 +2964,15 @@ private fun PlayerPage(
                 } else {
                     AlbumArtwork(album, Modifier.fillMaxSize())
                 }
-                Image(
-                    painter = painterResource(playerStickers[selectedPlayerSticker].second),
-                    contentDescription = "Selected player sticker",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).size(52.dp)
-                )
             }
         }
 
-        if (waveformEnabled) {
-            Spacer(Modifier.height(5.dp))
-            Box(Modifier.fillMaxWidth().height(76.dp).padding(horizontal = 0.dp), contentAlignment = Alignment.Center) {
-                LiveWaveform(audioSessionId, isPlaying, progress, p, waveformStyle,
-                    Modifier.fillMaxWidth().height(76.dp))
-            }
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.fillMaxWidth().height(78.dp), contentAlignment = Alignment.Center) {
+            PlayerWaveform(progress = progress, palette = p, modifier = Modifier.fillMaxWidth().height(72.dp))
         }
 
-        Spacer(Modifier.height(15.dp))
+        Spacer(Modifier.height(7.dp))
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -2829,9 +3005,8 @@ private fun PlayerPage(
                     color = if (isCurrentTrackLiked) p.accent else p.muted, fontSize = 12.sp,
                     modifier = Modifier.clickable {
                         isCurrentTrackLiked = !isCurrentTrackLiked
-                        val ids = likedPrefs.getStringSet("liked_track_ids", emptySet()).orEmpty().toMutableSet()
-                        if (isCurrentTrackLiked) ids.add(currentTrack.videoId) else ids.remove(currentTrack.videoId)
-                        likedPrefs.edit().putStringSet("liked_track_ids", ids).apply()
+                        saveLikedTrack(likedPrefs, currentTrack, isCurrentTrackLiked)
+                        onToggleLike(currentTrack, isCurrentTrackLiked)
                     }.padding(horizontal = 18.dp, vertical = 8.dp))
                 Text("⋮  Add to playlist", color = p.accent, fontSize = 12.sp,
                     modifier = Modifier.clickable(onClick = onAddCurrentTrack).padding(horizontal = 18.dp, vertical = 8.dp))
@@ -2839,51 +3014,6 @@ private fun PlayerPage(
         }
 
         Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            Text(
-                if (waveformEnabled) "✦ LIVE WAVEFORM ON" else "♫ ENABLE LIVE WAVEFORM",
-                color = if (waveformEnabled) p.accent else p.muted,
-                fontSize = 9.sp, letterSpacing = 1.1.sp,
-                modifier = Modifier.clip(RoundedCornerShape(30.dp)).background(p.card)
-                    .clickable {
-                        if (waveformEnabled) waveformEnabled = false
-                        else if (androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) waveformEnabled = true
-                        else waveformPermission.launch(Manifest.permission.RECORD_AUDIO)
-                    }.padding(horizontal = 16.dp, vertical = 9.dp)
-            )
-        }
-        if (waveformEnabled) {
-            Spacer(Modifier.height(7.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                listOf("BLUSH", "DREAM", "AURORA").forEachIndexed { index, label ->
-                    val chosen = waveformStyle == index
-                    Text(label, color = if (chosen) p.ink else p.muted, fontSize = 8.sp,
-                        letterSpacing = 1.1.sp, modifier = Modifier.padding(horizontal = 5.dp)
-                            .clip(RoundedCornerShape(30.dp))
-                            .background(if (chosen) p.accent.copy(alpha = 0.18f) else p.card.copy(alpha = 0.65f))
-                            .clickable { waveformStyle = index; audioSessionPrefs.edit().putInt("player_wave_style", index).apply() }
-                            .padding(horizontal = 11.dp, vertical = 7.dp))
-                }
-            }
-            Text("LIVE AUDIO REACTIVE · COLOURS ADAPT TO YOUR PLAYER THEME",
-                color = p.muted, fontSize = 7.sp, letterSpacing = 1.0.sp,
-                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-        }
-
-        Spacer(Modifier.height(13.dp))
-        Text("PERSONALISE YOUR PLAYER", color = p.muted, fontSize = 8.sp,
-            letterSpacing = 1.4.sp, fontWeight = FontWeight.SemiBold)
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            playerStickers.forEachIndexed { index, sticker ->
-                Text(sticker.first, color = p.ink, fontSize = 12.sp,
-                    modifier = Modifier.clip(RoundedCornerShape(14.dp))
-                        .background(if (selectedPlayerSticker == index) p.accent.copy(alpha = 0.20f) else p.card.copy(alpha = 0.72f))
-                        .border(1.dp, if (selectedPlayerSticker == index) p.accent else p.line, RoundedCornerShape(14.dp))
-                        .clickable { selectedPlayerSticker = index }
-                        .padding(horizontal = 14.dp, vertical = 9.dp))
-            }
-        }
         Spacer(Modifier.height(18.dp))
         Slider(
             value = progress.coerceIn(0f, 1f),
@@ -2895,6 +3025,8 @@ private fun PlayerPage(
             Text(formatClock(positionMs), color = p.ink, fontSize = 10.sp)
             Text(if (durationMs > 0L) formatClock(durationMs) else "—:—", color = p.muted, fontSize = 10.sp)
         }
+
+        Spacer(Modifier.height(10.dp))
 
         Spacer(Modifier.height(19.dp))
         Row(
@@ -3234,6 +3366,14 @@ private fun SettingsPage(
     onRememberHistory: (Boolean) -> Unit,
     profileName: String,
     onProfileName: (String) -> Unit,
+    youtubeEnabled: Boolean,
+    onYoutubeEnabled: (Boolean) -> Unit,
+    echoEnabled: Boolean,
+    onEchoEnabled: (Boolean) -> Unit,
+    monochromeEnabled: Boolean,
+    onMonochromeEnabled: (Boolean) -> Unit,
+    losslessServerUrl: String,
+    onLosslessServerUrl: (String) -> Unit,
     spotifyClientId: String,
     onSpotifyClientId: (String) -> Unit,
     spotifyConnected: Boolean,
@@ -3242,6 +3382,7 @@ private fun SettingsPage(
     onSpotifyConnect: () -> Unit,
     onSpotifyDisconnect: () -> Unit,
     onOpenEqualizer: () -> Unit,
+    onAddRemoteFlac: () -> Unit,
     onClearCache: () -> Unit,
     statusMessage: String?
 ) {
@@ -3320,7 +3461,20 @@ private fun SettingsPage(
         SettingRow(p, "Autoplay next", "Continue to the next track when the current track ends", autoplayNext, onAutoplayNext)
         SettingActionRow(p, "Equalizer", "Open HerMusic's built-in equalizer for the current playback session", onOpenEqualizer)
         SettingInfoRow(p, "Bass boost and spatial effect", "Controls appear in Equalizer when the active Android audio session and device expose those effects.")
-        SettingInfoRow(p, "Audio quality", "Online playback chooses the highest-bitrate stream exposed by the current provider. Imported local files keep their original quality.")
+        SettingInfoRow(p, "Online audio quality", "HerMusic selects the highest-bitrate audio stream exposed by YouTube Music and shows its reported codec and bitrate in the player. The source is compressed, so a higher bitrate does not make it true lossless audio.")
+        SettingInfoRow(p, "Lossless local playback", "Import FLAC files from Library → Offline. HerMusic decodes FLAC locally; online YouTube Music streams remain compressed.")
+        SettingActionRow(p, "PLAY AN ONLINE FLAC URL", "Stream a direct HTTPS FLAC file from a server you own or are authorized to use", onAddRemoteFlac)
+        SettingInfoRow(p, "Online FLAC quality", "The player checks the server's MIME type or .flac path before labelling a remote stream. Sample rate and bit depth are shown only when the source exposes them.")
+        Spacer(Modifier.height(10.dp))
+        SectionTitle("Music sources", "Turn each catalogue on or off", p)
+        SettingRow(p, "YouTube Music", "Search songs and artists from YouTube Music", youtubeEnabled, onYoutubeEnabled)
+        SettingRow(p, "Echo", "Include your connected Echo music catalogue", echoEnabled, onEchoEnabled)
+        SettingRow(p, "Monochrome", "Include the Monochrome catalogue", monochromeEnabled, onMonochromeEnabled)
+        Spacer(Modifier.height(10.dp))
+        if (echoEnabled) {
+            Text("ECHO SERVER", color = p.muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            RemoteFlacInput(p, "HTTPS server URL", losslessServerUrl, onLosslessServerUrl, singleLine = true)
+        }
 
         Spacer(Modifier.height(22.dp))
         SectionTitle("Your profile", "Personalize this device's HerMusic profile", p)
@@ -3458,6 +3612,69 @@ private fun SettingsPage(
             title = { Text("Privacy in HerMusic", color = p.ink, fontWeight = FontWeight.Bold) },
             text = { Text("Playlists, listening history and imported audio are stored locally on this device. Spotify is used for catalogue metadata after you connect it; audio playback uses a separate source or your imported files. You can disconnect Spotify in Settings. Imported audio remains in app storage until removed or the app is uninstalled.", color = p.muted, fontSize = 12.sp, lineHeight = 18.sp) },
             confirmButton = { TextButton(onClick = { showPrivacyDetails = false }) { Text("Close", color = p.accent) } }
+        )
+    }
+}
+
+@Composable
+private fun RemoteFlacDialog(
+    p: HerPalette,
+    onDismiss: () -> Unit,
+    onPlay: (url: String, title: String, artist: String) -> Unit
+) {
+    var url by remember { mutableStateOf("") }
+    var title by remember { mutableStateOf("") }
+    var artist by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = p.elevated,
+        title = { Text("Play online FLAC", color = p.ink, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Paste a direct HTTPS .flac file URL from a server or provider you are authorized to access. This does not unlock paid services or convert YouTube audio into lossless audio.", color = p.muted, fontSize = 11.sp, lineHeight = 16.sp)
+                RemoteFlacInput(p, "Direct HTTPS FLAC URL", url, { url = it }, singleLine = true)
+                RemoteFlacInput(p, "Track title (optional)", title, { title = it }, singleLine = true)
+                RemoteFlacInput(p, "Artist (optional)", artist, { artist = it }, singleLine = true)
+                error?.let { Text(it, color = p.accent, fontSize = 10.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                runCatching { RemoteFlacSource.validateHttpsUrl(url) }
+                    .onSuccess { onPlay(it, title, artist) }
+                    .onFailure { error = it.message ?: "Enter a valid HTTPS FLAC URL." }
+            }) { Text("PLAY", color = p.accent, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("CANCEL", color = p.muted) } }
+    )
+}
+
+@Composable
+private fun RemoteFlacInput(
+    p: HerPalette,
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    singleLine: Boolean
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.card)
+            .border(1.dp, p.line, RoundedCornerShape(12.dp)).padding(11.dp)
+    ) {
+        Text(label, color = p.muted, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = singleLine,
+            textStyle = TextStyle(color = p.ink, fontSize = 12.sp),
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isBlank()) Text("Enter $label", color = p.muted.copy(alpha = 0.7f), fontSize = 11.sp)
+                    inner()
+                }
+            }
         )
     }
 }

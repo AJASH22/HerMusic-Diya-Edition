@@ -74,13 +74,22 @@ if [[ ${#DEVICES[@]} -eq 0 ]]; then
   exit 0
 fi
 
-for serial in "${DEVICES[@]}"; do
-  echo "Installing on $serial..."
-  "$ADB" -s "$serial" install -r "$APK"
-  "$ADB" -s "$serial" shell pm path "$APP_ID" >/dev/null
-  echo "Launching HerMusic on $serial..."
-  "$ADB" -s "$serial" shell monkey -p "$APP_ID" 1
-  echo "INSTALL SUCCESS: $serial"
-done
+SERIAL="${DEVICES[0]}"
+if [[ ${#DEVICES[@]} -gt 1 ]]; then
+  echo "More than one Android device/emulator is connected:"
+  for serial in "${DEVICES[@]}"; do echo "  $serial"; done
+  read -r -p "Enter the exact device serial to install HerMusic on: " SERIAL
+  if [[ ! " ${DEVICES[*]} " =~ " ${SERIAL} " ]]; then
+    echo "ERROR: The selected serial is not an authorized connected device." >&2
+    exit 4
+  fi
+fi
+
+echo "Installing on $SERIAL..."
+"$ADB" -s "$SERIAL" install -r "$APK"
+"$ADB" -s "$SERIAL" shell pm path "$APP_ID" >/dev/null
+echo "Launching HerMusic on $SERIAL..."
+"$ADB" -s "$SERIAL" shell monkey -p "$APP_ID" 1
+echo "INSTALL SUCCESS: $SERIAL"
 
 echo "Completed. Spotify metadata still needs the one-time Client ID + Spotify authorization described in SPOTIFY_METADATA_SETUP.md."

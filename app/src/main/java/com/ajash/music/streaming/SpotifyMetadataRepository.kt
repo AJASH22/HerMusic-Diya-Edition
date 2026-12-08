@@ -228,7 +228,7 @@ object SpotifyMetadataRepository {
         track: OnlineTrack,
         forceRefresh: Boolean = false
     ): OnlineTrack {
-        if (track.videoId.startsWith("local:")) return track
+        if (track.videoId.startsWith("local:") || RemoteFlacSource.isRemoteFlacTrack(track) || MonochromeRepository.isTrack(track) || EchoLosslessRepository.isTrack(track)) return track
         val cacheKey = cacheKey(track.title, track.uploader)
         val now = System.currentTimeMillis()
         val cached = prefs.getString(PREF_CACHE_PREFIX + cacheKey, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -237,7 +237,13 @@ object SpotifyMetadataRepository {
         } else {
             val found = runCatching {
                 searchTracks(prefs, "${track.title} ${track.uploader}", 10)
-                    .let { SpotifyTrackMatcher.bestMatch(track.title, track.uploader, track.durationSeconds, it) }
+                    .let {
+                        SpotifyTrackMatcher.bestMatch(
+                            track.title, track.uploader, track.durationSeconds, it,
+                            expectedAlbum = track.albumTitle,
+                            expectedIsrc = track.spotifyIsrc
+                        )
+                    }
             }.getOrNull()
             if (found != null) {
                 prefs.edit().putString(PREF_CACHE_PREFIX + cacheKey,
@@ -259,7 +265,9 @@ object SpotifyMetadataRepository {
         if (spotifyTracks.isEmpty()) return youtubeTracks
         return youtubeTracks.map { youtube ->
             val match = SpotifyTrackMatcher.bestMatch(
-                youtube.title, youtube.uploader, youtube.durationSeconds, spotifyTracks
+                youtube.title, youtube.uploader, youtube.durationSeconds, spotifyTracks,
+                expectedAlbum = youtube.albumTitle,
+                expectedIsrc = youtube.spotifyIsrc
             )
             if (match == null) youtube else SpotifyTrackMatcher.apply(youtube, match)
         }
@@ -423,31 +431,58 @@ object SpotifyMetadataRepository {
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }
 
-/** Conservative matcher: title and artist must both agree before Spotify overwrites metadata. */
+/**
+ * Conservative Spotify metadata matcher. It uses stable identifiers first, then title,
+ * artist, album and duration. Explicit version tags (live/remix/remaster/etc.) must agree
+ * so a studio recording is not silently substituted for a different recording.
+ */
 object SpotifyTrackMatcher {
     fun bestMatch(
         title: String,
         artist: String,
         durationSeconds: Long,
-        candidates: List<SpotifyTrackMetadata>
+        candidates: List<SpotifyTrackMetadata>,
+        expectedAlbum: String? = null,
+        expectedIsrc: String? = null
     ): SpotifyTrackMetadata? = candidates
-        .map { candidate -> candidate to score(title, artist, durationSeconds, candidate) }
+        .map { candidate -> candidate to score(title, artist, durationSeconds, candidate, expectedAlbum, expectedIsrc) }
         .filter { it.second >= 82 }
         .maxByOrNull { it.second }
         ?.first
 
-    fun score(title: String, artist: String, durationSeconds: Long, candidate: SpotifyTrackMetadata): Int {
+    fun score(
+        title: String,
+        artist: String,
+        durationSeconds: Long,
+        candidate: SpotifyTrackMetadata,
+        expectedAlbum: String? = null,
+        expectedIsrc: String? = null
+    ): Int {
+        val wantedIsrc = normalizeIsrc(expectedIsrc)
+        val candidateIsrc = normalizeIsrc(candidate.isrc)
+        if (wantedIsrc.isNotBlank() && wantedIsrc == candidateIsrc) return 250
+
+        if (!versionsCompatible(title, candidate.title)) return 0
         val titleScore = textScore(title, candidate.title)
         val artistScore = textScore(artist, candidate.artistNames)
         if (titleScore < 65 || artistScore < 55) return 0
+
         var score = titleScore + artistScore
+        val wantedAlbum = expectedAlbum.orEmpty()
+        if (wantedAlbum.isNotBlank()) {
+            val albumScore = textScore(wantedAlbum, candidate.albumTitle)
+            if (albumScore >= 75) score += 8
+            else if (albumScore == 0) score -= 3
+        }
         if (durationSeconds > 0 && candidate.durationMs > 0) {
             val difference = kotlin.math.abs(durationSeconds * 1000L - candidate.durationMs)
+            if (difference > 30_000L) return 0
             score += when {
+                difference <= 2_000L -> 12
                 difference <= 4_000L -> 10
                 difference <= 10_000L -> 6
                 difference <= 20_000L -> 2
-                else -> -10
+                else -> -15
             }
         }
         return score
@@ -466,6 +501,37 @@ object SpotifyTrackMatcher {
         spotifyIsrc = metadata.isrc
     )
 
+    private fun versionsCompatible(left: String, right: String): Boolean =
+        versionTags(left) == versionTags(right)
+
+    private fun versionTags(value: String): Set<String> {
+        val normalized = java.text.Normalizer
+            .normalize(value.lowercase(Locale.ROOT), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        val tags = linkedSetOf<String>()
+        val patterns = linkedMapOf(
+            "live" to Regex("\\blive\\b"),
+            "remix" to Regex("\\bremix\\b"),
+            "remaster" to Regex("\\b(remaster|remastered)\\b"),
+            "acoustic" to Regex("\\bacoustic\\b"),
+            "instrumental" to Regex("\\binstrumental\\b"),
+            "karaoke" to Regex("\\bkaraoke\\b"),
+            "demo" to Regex("\\bdemo\\b"),
+            "radio-edit" to Regex("\\bradio edit\\b"),
+            "sped-up" to Regex("\\bsped up\\b"),
+            "slowed" to Regex("\\bslowed\\b"),
+            "taylors-version" to Regex("\\btaylor s version\\b|\\btaylors version\\b")
+        )
+        patterns.forEach { (tag, regex) -> if (regex.containsMatchIn(normalized)) tags += tag }
+        return tags
+    }
+
+    private fun normalizeIsrc(value: String?): String = value.orEmpty()
+        .uppercase(Locale.ROOT).filter(Char::isLetterOrDigit)
+
     private fun textScore(left: String, right: String): Int {
         val a = normalize(left)
         val b = normalize(right)
@@ -479,7 +545,9 @@ object SpotifyTrackMatcher {
         return (overlap * 100.0).toInt()
     }
 
-    private fun normalize(value: String): String = value.lowercase(Locale.ROOT)
+    private fun normalize(value: String): String = java.text.Normalizer
+        .normalize(value.lowercase(Locale.ROOT), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "")
         .replace(Regex("\\(.*?\\)|\\[.*?\\]"), " ")
         .replace(Regex("\\b(feat|featuring|ft)\\b.*$"), " ")
         .replace(Regex("[^a-z0-9]+"), " ")
